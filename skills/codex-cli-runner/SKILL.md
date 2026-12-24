@@ -1,6 +1,6 @@
 ---
 name: codex-cli-runner
-description: "在主对话中调用终端 Codex CLI，按环境复用常驻实例或单次执行，跟踪进度、复用会话并审核结果。适合用户指定 CLI 执行，或可独立完成的大范围代码排查、已授权开发、构建和测试。简单查询、方案讨论和 CLI 执行者自身不触发。"
+description: "在主对话中调用终端 Codex CLI，按环境复用常驻实例或单次执行，跟踪进度、按发起对话复用临时上下文并审核结果。适合用户指定 CLI 执行，或可独立完成的大范围代码排查、已授权开发、构建和测试。简单查询、方案讨论和 CLI 执行者自身不触发。"
 ---
 
 # Codex CLI 任务执行
@@ -9,15 +9,15 @@ description: "在主对话中调用终端 Codex CLI，按环境复用常驻实�
 
 ## 终端与运行模式
 
-从本技能目录调用 [scripts/run.py](scripts/run.py)。使用当前系统的 Python 3.9+、Git 和 PATH 中的 Codex CLI，沿用用户的模型和认证设置。任务目录须在 Git 工作区内。
+从本技能目录调用 [scripts/run.py](scripts/run.py)。使用当前系统的 Python 3.9+、Git 和 PATH 中的 Codex CLI，沿用用户的认证设置。常驻和单次执行默认使用 GPT-6.2 Sol、High 推理、Fast 服务，独立于主对话模型。任务目录须在 Git 工作区内。
 
-默认先连接同一 Codex 主目录下的[常驻实例](scripts/terminal.py)，复用原生交互界面。切换会话会替换标签页里的界面，先确认用户已结束手动操作。任务结束后保留常驻实例。
+多个主对话共用同一 Codex 主目录下的[常驻实例](scripts/terminal.py)，同时到达的请求排队执行。终端显示进度，结果通过各自的调用连接返回。禁止向桌面端新增对话或写入已有对话历史。
 
 - Windows 使用 `wt -w 0 new-tab` 在最近使用的 Windows Terminal 窗口增加标签页。默认使用终端默认配置，环境变量 `CODEX_CLI_RUNNER_PROFILE` 可指定已有配置名，例如 `Git Bash`。
 - Linux、macOS 和 WSL 优先使用当前 tmux 会话的新窗口。图形环境支持 GNOME Terminal、Konsole 和 macOS 的 iTerm2（`TERM_PROGRAM=iTerm.app`）。
 - 使用 macOS Terminal、SSH 或其他终端时，可在目标标签页运行 `python3 -X utf8 scripts/run.py --foreground --project "/项目路径"`，后续从同一系统和用户环境分发。WSL 使用 Linux 侧的工具和配置。
 
-常驻模式需要支持 `app-server` 和 `--remote` 的 Codex CLI，以及当前 Python 环境或 Codex 主目录 `codex-cli-runner/lib` 下的 `websockets>=15,<17`。用户明确要求常驻时先用 `--start` 启动或检查，成功时显示 PID，失败时说明原因。普通任务缺少终端或常驻依赖时会在发送前回退到 `codex exec`。也可用 `--once` 显式单次执行。
+常驻模式需要支持 `app-server` 临时会话 的 Codex CLI，以及当前 Python 环境或 Codex 主目录 `codex-cli-runner/lib` 下的 `websockets>=15,<17`。用户明确要求常驻时先用 `--start` 启动或检查，成功时显示 PID，失败时说明原因。普通任务缺少终端或常驻依赖时会在发送前回退到 `codex exec --ephemeral`。也可用 `--once` 显式单次执行。
 
 ## 分发
 
@@ -43,6 +43,6 @@ PowerShell 7
 ## 跟踪和验收
 
 - 保留本次分发脚本的进程句柄，持续读取进度直至结束。按实际事件简报关键进展和阻塞，避免转发原始日志。用户中止时停止任务，核对已产生的改动。
-- 记录输出中的会话 UUID。同一任务后续轮次追加 `--resume UUID`，每轮重新指定写入授权。项目、分支或任务改变时新开会话。不要按最近时间猜测会话。脚本在 Codex 主目录的 `codex-cli-runner/` 保存项目与分支映射，历史由 CLI 管理。
+- 自动读取发起方的 `CODEX_THREAD_ID`。同一主对话、目录、分支和权限模式复用内存中的临时上下文。每轮单独核对授权。常驻实例重启后上下文失效，缺少发起方 ID 或使用 `--once` 时每次独立执行。后续任务须附必要上下文，不使用 `--resume` 或最近会话。
 - CLI 的结论需要核实。对照执行前后的状态、相关差异和测试证据，包含新增文件。只补缺失的验证。区分完成、未测和失败，直接在主对话交付结果。
 - 失败或中断先核对现场，避免重复执行有副作用的步骤。不提高权限重试。提交、推送、部署、对外发送和设备网络操作由主对话按原有授权规则另行处理。

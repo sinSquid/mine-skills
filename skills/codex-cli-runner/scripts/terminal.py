@@ -1,4 +1,4 @@
-"""用本机管道或 Unix 套接字串行分发任务，复用原生 Codex 终端。"""
+"""用本机管道或 Unix 套接字串行分发任务，按发起对话复用临时上下文。"""
 
 from contextlib import ExitStack
 import hashlib
@@ -12,8 +12,9 @@ import shutil
 import socket
 import subprocess
 import sys
-import threading
 import time
+
+from runner_defaults import CLI_ARGS, EFFORT, MODEL, TIER, cli_environment, project_config
 
 
 class Unavailable(Exception):
@@ -33,8 +34,8 @@ def lock_file(handle):
 def pipe_name(state):
     if os.name == "nt":
         suffix = hashlib.sha256(str(state.resolve()).lower().encode()).hexdigest()[:20]
-        return rf"\\.\pipe\codex-cli-runner-{suffix}"
-    path = str(state / "terminal.sock")
+        return rf"\\.\pipe\codex-cli-runner-v2-{suffix}"
+    path = str(state / "terminal-v2.sock")
     if len(os.fsencode(path)) >= 104:
         raise Unavailable("Unix 套接字路径过长，请缩短 CODEX_HOME")
     return path
@@ -108,15 +109,21 @@ def connect(state, cli):
         except (FileNotFoundError, ConnectionRefusedError):
             if launcher.poll() not in (None, 0):
                 break
-    raise Unavailable(f"常驻 CLI 启动失败，请检查终端和 {state / 'server.log'}")
+    raise Unavailable(f"常驻 CLI 启动失败，请检查终端和 {state / 'server-v2.log'}")
 
 
 def dispatch(state, cli, request):
     with (state / "client.lock").open("a+b") as lock:
-        try:
-            lock_file(lock)
-        except OSError:
-            sys.exit("常驻 CLI 正在处理其他任务。")
+        waiting = False
+        while True:
+            try:
+                lock_file(lock)
+                break
+            except (PermissionError, BlockingIOError):
+                if not waiting:
+                    yield {"status": "常驻 CLI 正忙，正在排队。"}
+                    waiting = True
+                time.sleep(0.25)
         with connect(state, cli) as conn:
             conn.send_bytes(json.dumps(request).encode())
             while True:
@@ -129,13 +136,10 @@ def dispatch(state, cli, request):
 
 
 class Server:
-    def __init__(self, ws, cli, url, process):
-        self.process = process
+    def __init__(self, ws, process):
         self.ws = ws
-        self.cli = cli
-        self.url = url
-        self.ui = None
-        self.session = None
+        self.process = process
+        self.sessions = {}
         self.sequence = 0
         self.conn = None
         self.call("initialize", {"clientInfo": {"name": "codex-cli-runner", "version": "1"}})
@@ -168,62 +172,41 @@ class Server:
                 return message["result"]
 
     def emit(self, **event):
+        if "status" in event or event.get("type") == "turn.completed":
+            print(event.get("status", "任务完成"), flush=True)
         self.conn.send_bytes(json.dumps(event).encode())
 
-    def watch_ui(self, ui):
-        ui.wait()
-        if ui is self.ui:
-            self.ws.close()
-            self.process.terminate()
-            os._exit(0)
-
-    def show(self, task, session):
-        if not self.ui or session != self.session:
-            if self.ui:
-                previous, self.ui = self.ui, None
-                previous.terminate()
-                previous.wait()
-            self.ui = subprocess.Popen([self.cli, "--remote", self.url,
-                                        "--remote-auth-token-env", "RUNNER_TOKEN",
-                                        "-C", task["cwd"], *(["resume", session] if session else [])],
-                                       cwd=task["cwd"])
-            self.session = session
-            threading.Thread(target=self.watch_ui, args=(self.ui,), daemon=True).start()
-            time.sleep(1)
-            if self.ui.poll() is not None:
-                raise RuntimeError("Codex 交互界面启动失败。")
-        if self.conn:
-            self.emit(status=f"Codex CLI PID {self.ui.pid}")
-
     def run(self, task):
-        if task.get("start") and not self.ui:
-            self.show(task, None)
-            return
+        self.emit(status=f"Codex CLI PID {self.process.pid}")
         if task.get("start"):
-            self.call("config/read", {})
-            self.emit(status=f"Codex CLI PID {self.ui.pid}")
+            config = self.call("config/read", {})["config"]
+            self.emit(status=" / ".join(str(config.get(key)) for key in
+                                        ("model", "model_reasoning_effort", "service_tier")))
             return
-        if self.session:
-            current = self.call("thread/read", {"threadId": self.session})["thread"]
-            if current["status"]["type"] == "active":
-                raise RuntimeError("请等待交互任务结束后再分发。")
-        params = {"cwd": task["cwd"], "sandbox": task["mode"], "approvalPolicy": "never"}
-        resume = task["resume"]
-        if resume:
-            params["threadId"] = resume
-        info = self.call("thread/resume" if resume else "thread/start", params)
-        session = info["thread"]["id"]
-        expected = "workspaceWrite" if task["mode"] == "workspace-write" else "readOnly"
-        if (info["sandbox"]["type"] != expected or info["approvalPolicy"] != "never"
-                or Path(info["cwd"]) != Path(task["cwd"]) or (resume and resume != session)):
-            raise RuntimeError("CLI 返回的项目、权限或会话不匹配。")
-        if info["thread"].get("status", {}).get("type") == "active":
-            raise RuntimeError("当前 Codex 会话仍在执行任务。")
+        parent = task.get("parent")
+        key = (parent, task["root"], task["cwd"], task["branch"], task["mode"])
+        session = self.sessions.get(key) if parent else None
+        if not session:
+            info = self.call("thread/start", {
+                "cwd": task["cwd"], "sandbox": task["mode"], "approvalPolicy": "never",
+                "model": MODEL, "serviceTier": TIER, "ephemeral": True,
+                "config": project_config(task["root"])})
+            thread = info["thread"]
+            expected = "workspaceWrite" if task["mode"] == "workspace-write" else "readOnly"
+            if (thread.get("ephemeral") is not True or thread.get("path") is not None
+                    or info["sandbox"]["type"] != expected or info["approvalPolicy"] != "never"
+                    or Path(info["cwd"]) != Path(task["cwd"])):
+                raise RuntimeError("CLI 未确认临时模式、目录或权限，已停止。")
+            session = thread["id"]
+            if parent:
+                self.sessions[key] = session
+        label = parent[-8:] if parent else "standalone"
+        print(f"[{label}] {task['cwd']} · {task['branch']} · {task['mode']}", flush=True)
         self.emit(type="thread.started", thread_id=session)
-        turn = self.call("turn/start", {"threadId": session, "input": [
+        turn = self.call("turn/start", {"threadId": session, "model": MODEL,
+                         "effort": EFFORT, "serviceTier": TIER, "input": [
             {"type": "text", "text": task["instructions"]}]})["turn"]["id"]
         try:
-            self.show(task, session)
             while True:
                 message = self.receive()
                 data = message.get("params", {})
@@ -251,8 +234,6 @@ class Server:
 
 
 def serve(state, cli, directory=None):
-    os.environ.update(CODEX_CLI_RUNNER_ACTIVE="1", RUST_LOG="error")
-    os.environ.pop("CODEX_THREAD_ID", None)
     open_socket = websocket_client(state)
     address = pipe_name(state)
     if Path(cli).suffix.lower() == ".cmd":
@@ -265,19 +246,18 @@ def serve(state, cli, directory=None):
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     with ExitStack() as stack:
-        lock = stack.enter_context((state / "server.lock").open("a+b"))
+        lock = stack.enter_context((state / "server-v2.lock").open("a+b"))
         try:
             lock_file(lock)
         except OSError:
             sys.exit("已有常驻 CLI，请使用 --start 检查。")
         if os.name != "nt" and Path(address).is_socket():
             Path(address).unlink()
-        process = subprocess.Popen([cli, "app-server", "--listen", url, "--ws-auth",
+        process = subprocess.Popen([cli, "app-server", *CLI_ARGS, "--listen", url, "--ws-auth",
                                     "capability-token", "--ws-token-sha256", digest],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=stack.enter_context((state / "server.log").open("w")))
+                                   env=cli_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=stack.enter_context((state / "server-v2.log").open("w")))
         stack.callback(process.terminate)
-        os.environ["RUNNER_TOKEN"] = token
         for _ in range(80):
             if process.poll() is not None:
                 sys.exit("启动失败，查看 server.log")
@@ -290,10 +270,9 @@ def serve(state, cli, directory=None):
         else:
             sys.exit("CLI 启动超时")
         stack.callback(ws.close)
-        server = Server(ws, cli, url, process)
+        server = Server(ws, process)
         listener = stack.enter_context(Listener(address, authkey=ensure_key(state)))
-        if directory:
-            server.show({"cwd": str(directory)}, None)
+        print(f"Codex CLI PID {process.pid} · {MODEL} / {EFFORT} / {TIER} · 等待任务", flush=True)
         while process.poll() is None:
             with listener.accept() as conn:
                 server.conn = conn

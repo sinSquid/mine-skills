@@ -10,6 +10,9 @@ import subprocess
 import sys
 from uuid import UUID
 
+sys.dont_write_bytecode = True
+from runner_defaults import CLI_ARGS, cli_environment, project_config
+
 
 def report(message):
     print(message, file=sys.stderr, flush=True)
@@ -27,14 +30,12 @@ def project_info(directory):
     return {"cwd": str(directory), "root": root, "branch": branch}
 
 
-def execute_once(cli, args, directory, mode, instructions):
-    command = [cli, "exec", "--json", "--sandbox", mode, "-c", 'approval_policy="never"']
-    if args.resume:
-        command.extend(["resume", str(args.resume)])
+def execute_once(cli, directory, mode, instructions, root):
+    command = [cli, "exec", "--ephemeral", *CLI_ARGS, "--json", "--sandbox", mode, "-c", 'approval_policy="never"']
+    for key, value in project_config(root).items():
+        command.extend(["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"])
     command.append("-")
-    env = dict(os.environ, CODEX_CLI_RUNNER_ACTIVE="1", RUST_LOG="error")
-    env.pop("CODEX_THREAD_ID", None)
-    with subprocess.Popen(command, cwd=directory, env=env, text=True, encoding="utf-8",
+    with subprocess.Popen(command, cwd=directory, env=cli_environment(), text=True, encoding="utf-8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         try:
             with process.stdin:
@@ -52,15 +53,14 @@ def execute_once(cli, args, directory, mode, instructions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path)
-    parser.add_argument("--resume", type=UUID, help="本脚本在同一项目和分支返回的会话 ID")
     parser.add_argument("--write", action="store_true", help="仅用于已授权的工作区写入")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--start", action="store_true", help="启动或检查常驻 CLI")
     modes.add_argument("--foreground", action="store_true", help="在当前交互终端运行常驻 CLI")
     modes.add_argument("--once", action="store_true", help="使用 codex exec 运行一轮")
     args = parser.parse_args()
-    if (args.start or args.foreground) and (args.resume or args.write):
-        parser.error("启动常驻 CLI 时不能指定 --resume 或 --write")
+    if (args.start or args.foreground) and args.write:
+        parser.error("启动常驻 CLI 时不能指定 --write")
     if not (args.start or args.foreground or args.project):
         parser.error("请提供 --project 或 --start")
     if os.getenv("CODEX_CLI_RUNNER_ACTIVE"):
@@ -78,7 +78,6 @@ def main():
     if not directory.is_dir():
         parser.error("项目路径必须是目录")
     if not args.once:
-        sys.dont_write_bytecode = True
         from terminal import Unavailable, dispatch, serve
     if args.start or args.foreground:
         try:
@@ -94,11 +93,6 @@ def main():
         report("常驻 CLI 已就绪。")
         return
     project = project_info(directory)
-    if args.resume:
-        record = state / str(args.resume)
-        if not record.is_file() or json.loads(record.read_text()) != project:
-            sys.exit("会话未知或项目、分支已改变，拒绝续接。")
-
     task = sys.stdin.read().strip()
     if not task:
         sys.exit("请通过标准输入传入任务。")
@@ -116,12 +110,12 @@ def main():
             try:
                 yield from dispatch(state, cli, {
                     "cwd": str(directory), "mode": mode, "instructions": instructions,
-                    "resume": str(args.resume) if args.resume else None,
+                    "parent": parent, "branch": project["branch"], "root": project["root"],
                 })
                 return
             except Unavailable as error:
                 report(f"[单次执行] {error}，使用 codex exec。")
-        yield from execute_once(cli, args, directory, mode, instructions)
+        yield from execute_once(cli, directory, mode, instructions, project["root"])
 
     final = ""
     completed = False
@@ -133,10 +127,7 @@ def main():
         kind = event.get("type")
         if kind == "thread.started":
             session = UUID(event["thread_id"])
-            if args.resume and session != args.resume:
-                sys.exit("CLI 返回了其他会话，已停止。")
-            (state / str(session)).write_text(json.dumps(project))
-            report(f"[会话] {session}")
+            report(f"[临时执行] {session}")
         elif kind == "item.completed":
             item = event["item"]
             action = item["type"]
