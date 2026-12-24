@@ -4,6 +4,7 @@
 
 ## 技能索引
 
+- [codex-cli-runner](skills/codex-cli-runner/SKILL.md) 由主对话调用终端 Codex CLI，跟踪进度、复用会话并核查结果。
 - [git-test-release](skills/git-test-release/SKILL.md) 用于测试发布中的 Git 操作，包括合入测试分支和推送测试 Tag。
 - [prompt-optimizer](skills/prompt-optimizer/SKILL.md) 把口语、零散需求或已有提示词整理成可直接交给 AI 的指令。
 
