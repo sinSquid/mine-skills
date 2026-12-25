@@ -58,6 +58,9 @@ def main():
     modes.add_argument("--start", action="store_true", help="启动或检查常驻 CLI")
     modes.add_argument("--foreground", action="store_true", help="在当前交互终端运行常驻 CLI")
     modes.add_argument("--once", action="store_true", help="使用 codex exec 运行一轮")
+    modes.add_argument("--status", action="store_true", help="查看当前聊天关联的 CLI 会话")
+    modes.add_argument("--link", type=UUID, help="关联当前范围内已有的聊天 ID 或 CLI 会话 ID")
+    modes.add_argument("--unlink", action="store_true", help="解除当前聊天关联，下次创建独立会话")
     args = parser.parse_args()
     if (args.start or args.foreground) and args.write:
         parser.error("启动常驻 CLI 时不能指定 --write")
@@ -93,10 +96,21 @@ def main():
         report("常驻 CLI 已就绪。")
         return
     project = project_info(directory)
+    mode = "workspace-write" if args.write else "read-only"
+    if args.status or args.link or args.unlink:
+        if not parent:
+            parser.error("关联操作需要 CODEX_THREAD_ID")
+        action = "link" if args.link else "unlink" if args.unlink else "status"
+        request = dict(project, parent=parent, mode=mode, action=action, target=str(args.link or ""))
+        try:
+            for event in dispatch(state, cli, request):
+                report(event["status"])
+        except Unavailable as error:
+            sys.exit(str(error))
+        return
     task = sys.stdin.read().strip()
     if not task:
         sys.exit("请通过标准输入传入任务。")
-    mode = "workspace-write" if args.write else "read-only"
     instructions = f"""你是本轮 CLI 执行者。项目 {directory}，分支 {project['branch']}，权限 {mode}。
 直接完成下方任务，禁止再次委派、调用 codex 或 codex-cli-runner。遵守全局和项目 AGENTS.md。
 本轮授权仅以下方任务为准。保留已有改动，禁止提交、推送、部署、对外发送消息和修改设备网络。

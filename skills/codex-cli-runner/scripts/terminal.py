@@ -1,9 +1,13 @@
-"""用本机管道或 Unix 套接字串行分发任务，按发起对话复用临时上下文。"""
+"""用本机管道或 Unix 套接字分发任务，不同临时会话并行，同一会话串行。"""
 
+from collections import deque
 from contextlib import ExitStack
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
 import hashlib
 import json
-from multiprocessing.connection import Client, Listener
+from multiprocessing import AuthenticationError
+from multiprocessing.connection import Client, Listener, answer_challenge, deliver_challenge
 import os
 from pathlib import Path
 import secrets
@@ -15,6 +19,10 @@ import sys
 import time
 
 from runner_defaults import CLI_ARGS, EFFORT, MODEL, TIER, cli_environment, project_config
+
+
+START_TIMEOUT = 15
+RPC_TIMEOUT = 30
 
 
 class Unavailable(Exception):
@@ -34,15 +42,15 @@ def lock_file(handle):
 def pipe_name(state):
     if os.name == "nt":
         suffix = hashlib.sha256(str(state.resolve()).lower().encode()).hexdigest()[:20]
-        return rf"\\.\pipe\codex-cli-runner-v2-{suffix}"
-    path = str(state / "terminal-v2.sock")
+        return rf"\\.\pipe\codex-cli-runner-v3-{suffix}"
+    path = str(state / "terminal-v3.sock")
     if len(os.fsencode(path)) >= 104:
         raise Unavailable("Unix 套接字路径过长，请缩短 CODEX_HOME")
     return path
 
 
 def terminal_command(state, cli):
-    worker = [sys.executable, "-B", str(Path(__file__).resolve()), str(state), cli]
+    worker = [sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()), str(state), cli]
     if os.name == "nt":
         if shutil.which("wt.exe"):
             profile = os.getenv("CODEX_CLI_RUNNER_PROFILE")
@@ -67,6 +75,8 @@ def terminal_command(state, cli):
             return ["gnome-terminal", "--tab", "--", *worker]
         if shutil.which("konsole"):
             return ["konsole", "--new-tab", "-e", *worker]
+    if sys.platform == "darwin":
+        return worker
     raise Unavailable("未检测到支持自动开标签页的终端，可在目标终端运行 --foreground")
 
 
@@ -101,47 +111,69 @@ def connect(state, cli):
         pass
     command = terminal_command(state, cli)
     websocket_client(state)
-    launcher = subprocess.Popen(command)
-    for _ in range(150):
+    if command[0] == sys.executable:
+        with (state / "runner-v3.log").open("w") as log:
+            launcher = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=log)
+    else:
+        launcher = subprocess.Popen(command)
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
         time.sleep(0.1)
         try:
             return Client(address, authkey=key)
         except (FileNotFoundError, ConnectionRefusedError):
             if launcher.poll() not in (None, 0):
                 break
-    raise Unavailable(f"常驻 CLI 启动失败，请检查终端和 {state / 'server-v2.log'}")
+    raise Unavailable(f"常驻 CLI 启动失败，请检查终端和 {state / 'server-v3.log'}")
 
 
 def dispatch(state, cli, request):
+    address = pipe_name(state)
+    try:
+        key = (state / "terminal.key").read_bytes()
+        if len(key) != 32:
+            raise FileNotFoundError("实例密钥尚未写入")
+        conn = Client(address, authkey=key)
+    except (FileNotFoundError, ConnectionRefusedError):
+        conn = start_locked(state, cli)
+    with conn:
+        conn.send_bytes(json.dumps(request).encode())
+        while True:
+            event = json.loads(conn.recv_bytes())
+            if "error" in event:
+                sys.exit(event["error"])
+            if "done" in event:
+                return
+            yield event
+
+
+def start_locked(state, cli):
+    deadline = time.monotonic() + START_TIMEOUT
     with (state / "client.lock").open("a+b") as lock:
-        waiting = False
         while True:
             try:
                 lock_file(lock)
                 break
             except (PermissionError, BlockingIOError):
-                if not waiting:
-                    yield {"status": "常驻 CLI 正忙，正在排队。"}
-                    waiting = True
-                time.sleep(0.25)
-        with connect(state, cli) as conn:
-            conn.send_bytes(json.dumps(request).encode())
-            while True:
-                event = json.loads(conn.recv_bytes())
-                if "error" in event:
-                    sys.exit(event["error"])
-                if "done" in event:
-                    return
-                yield event
+                if time.monotonic() >= deadline:
+                    raise Unavailable("等待常驻 CLI 启动锁超时")
+                time.sleep(0.1)
+        return connect(state, cli)
 
 
 class Server:
+    """One WebSocket reader routes RPC replies by ID and notifications by thread."""
+
     def __init__(self, ws, process):
         self.ws = ws
         self.process = process
-        self.sessions = {}
+        self.lock = Lock()
+        self.pending = {}
+        self.channels = {}
         self.sequence = 0
-        self.conn = None
+        self.closed = Event()
+        Thread(target=self.receive, daemon=True).start()
         self.call("initialize", {"clientInfo": {"name": "codex-cli-runner", "version": "1"}})
         self.send({"method": "initialized"})
 
@@ -149,45 +181,100 @@ class Server:
         self.ws.send(json.dumps(message))
 
     def receive(self):
-        while True:
-            try:
-                message = json.loads(self.ws.recv(timeout=0.25))
-            except TimeoutError:
-                if self.conn and self.conn.poll():
-                    raise ConnectionAbortedError("任务调用方已断开")
-                continue
-            if "method" in message and "id" in message:
-                self.send({"id": message["id"], "error": {"code": -32601, "message": "Unsupported"}})
-                continue
-            return message
+        try:
+            while True:
+                message = json.loads(self.ws.recv())
+                if "method" in message and "id" in message:
+                    self.send({"id": message["id"], "error": {"code": -32601, "message": "Unsupported"}})
+                    continue
+                with self.lock:
+                    if "id" in message:
+                        channel = self.pending.get(message["id"])
+                    elif message.get("method") in ("turn/completed", "item/completed"):
+                        channel = self.channels.get(message["params"]["threadId"])
+                    else:
+                        continue
+                    if channel is not None:
+                        channel.put(message)
+        finally:
+            with self.lock:
+                self.closed.set()
+                for channel in [*self.pending.values(), *self.channels.values()]:
+                    channel.put(None)
 
     def call(self, method, params):
-        self.sequence += 1
-        self.send({"id": self.sequence, "method": method, "params": params})
+        reply = Queue()
+        with self.lock:
+            if self.closed.is_set():
+                raise RuntimeError("常驻 CLI 连接已关闭")
+            self.sequence += 1
+            request_id = self.sequence
+            self.pending[request_id] = reply
+        try:
+            self.send({"id": request_id, "method": method, "params": params})
+            try:
+                message = reply.get(timeout=RPC_TIMEOUT)
+            except Empty:
+                raise TimeoutError(f"{method} 等待 CLI 确认超时，请核对现场。") from None
+            if message is None:
+                raise RuntimeError("常驻 CLI 连接中断")
+            if "error" in message:
+                raise RuntimeError(message["error"]["message"])
+            return message["result"]
+        finally:
+            with self.lock:
+                self.pending.pop(request_id)
+
+
+def emit(conn, **event):
+    conn.send_bytes(json.dumps(event).encode())
+
+
+class Session:
+    """A FIFO with at most one active worker. Idle sessions retain only context."""
+
+    def __init__(self, server):
+        self.server = server
+        self.thread_id = None
+        self.jobs = deque()
+        self.lock = Lock()
+        self.events = Queue()
+        self.uncertain = False
+
+    def submit(self, conn, task):
+        with self.lock:
+            if self.jobs:
+                emit(conn, status="同一 CLI 会话正在执行任务，已排队。")
+            self.jobs.append((conn, task))
+            if len(self.jobs) == 1:
+                Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
         while True:
-            message = self.receive()
-            if message.get("id") == self.sequence:
-                if "error" in message:
-                    raise RuntimeError(message["error"]["message"])
-                return message["result"]
+            with self.lock:
+                conn, task = self.jobs[0]
+            with conn:
+                try:
+                    if not conn.poll():
+                        self.run(conn, task)
+                        emit(conn, done=True)
+                except Exception as error:
+                    try:
+                        emit(conn, error=str(error)[:300])
+                    except OSError:
+                        pass
+            with self.lock:
+                self.jobs.popleft()
+                if not self.jobs:
+                    return
 
-    def emit(self, **event):
-        if "status" in event or event.get("type") == "turn.completed":
-            print(event.get("status", "任务完成"), flush=True)
-        self.conn.send_bytes(json.dumps(event).encode())
-
-    def run(self, task):
-        self.emit(status=f"Codex CLI PID {self.process.pid}")
-        if task.get("start"):
-            config = self.call("config/read", {})["config"]
-            self.emit(status=" / ".join(str(config.get(key)) for key in
-                                        ("model", "model_reasoning_effort", "service_tier")))
-            return
+    def run(self, conn, task):
+        if self.uncertain:
+            raise RuntimeError("上轮执行状态未知，请核对现场后解除关联。")
         parent = task.get("parent")
-        key = (parent, task["root"], task["cwd"], task["branch"], task["mode"])
-        session = self.sessions.get(key) if parent else None
+        session = self.thread_id
         if not session:
-            info = self.call("thread/start", {
+            info = self.server.call("thread/start", {
                 "cwd": task["cwd"], "sandbox": task["mode"], "approvalPolicy": "never",
                 "model": MODEL, "serviceTier": TIER, "ephemeral": True,
                 "config": project_config(task["root"])})
@@ -198,17 +285,37 @@ class Server:
                     or Path(info["cwd"]) != Path(task["cwd"])):
                 raise RuntimeError("CLI 未确认临时模式、目录或权限，已停止。")
             session = thread["id"]
-            if parent:
-                self.sessions[key] = session
+            self.thread_id = session
         label = parent[-8:] if parent else "standalone"
         print(f"[{label}] {task['cwd']} · {task['branch']} · {task['mode']}", flush=True)
-        self.emit(type="thread.started", thread_id=session)
-        turn = self.call("turn/start", {"threadId": session, "model": MODEL,
-                         "effort": EFFORT, "serviceTier": TIER, "input": [
-            {"type": "text", "text": task["instructions"]}]})["turn"]["id"]
+        emit(conn, type="thread.started", thread_id=session)
+        with self.server.lock:
+            self.server.channels[session] = self.events
+        try:
+            self.turn(conn, task, session)
+        except TimeoutError:
+            # A late turn/start or interrupt response cannot safely be replayed.
+            self.uncertain = True
+            raise
+        finally:
+            with self.server.lock:
+                self.server.channels.pop(session, None)
+
+    def turn(self, conn, task, session):
+        turn = self.server.call("turn/start", {
+            "threadId": session, "model": MODEL, "effort": EFFORT, "serviceTier": TIER,
+            "input": [{"type": "text", "text": task["instructions"]}],
+        })["turn"]["id"]
         try:
             while True:
-                message = self.receive()
+                if conn.poll():
+                    raise ConnectionAbortedError("任务调用方已断开")
+                try:
+                    message = self.events.get(timeout=0.25)
+                except Empty:
+                    continue
+                if message is None:
+                    raise RuntimeError("常驻 CLI 连接中断")
                 data = message.get("params", {})
                 if data.get("threadId") != session:
                     continue
@@ -217,20 +324,97 @@ class Server:
                     result = data["turn"]
                     if result["status"] != "completed":
                         raise RuntimeError((result.get("error") or {}).get("message", result["status"]))
-                    self.emit(type="turn.completed")
+                    emit(conn, type="turn.completed")
                     return
                 if method == "item/completed" and data.get("turnId") == turn:
                     item = data["item"]
                     if item["type"] == "agentMessage" and item.get("phase") != "commentary":
-                        self.emit(type="item.completed", item={"type": "agent_message", "text": item["text"]})
+                        emit(conn, type="item.completed", item={"type": "agent_message", "text": item["text"]})
                     elif item["type"] == "commandExecution":
-                        self.emit(status=f"命令结束 · 退出码 {item.get('exitCode')}")
+                        emit(conn, status=f"命令结束 · 退出码 {item.get('exitCode')}")
                     elif item["type"] == "fileChange":
-                        self.emit(status=f"文件变更 · {len(item['changes'])} 项")
+                        emit(conn, status=f"文件变更 · {len(item['changes'])} 项")
         except (ConnectionError, EOFError):
-            self.conn = None
-            self.call("turn/interrupt", {"threadId": session, "turnId": turn})
+            self.server.call("turn/interrupt", {"threadId": session, "turnId": turn})
             raise
+
+
+class Router:
+    """Serialize binding changes and enqueueing, never wait for RPCs under the lock."""
+
+    def __init__(self, server):
+        self.server = server
+        self.bindings = {}
+        self.lock = Lock()
+
+    def submit(self, conn, task):
+        emit(conn, status=f"Codex CLI PID {self.server.process.pid}")
+        if task.get("start"):
+            config = self.server.call("config/read", {})["config"]
+            emit(conn, status=" / ".join(str(config.get(key)) for key in
+                                        ("model", "model_reasoning_effort", "service_tier")))
+            return False
+        with self.lock:
+            return self.route(conn, task)
+
+    def route(self, conn, task):
+        parent = task.get("parent")
+        scope = (Path(task["root"]), Path(task["cwd"]), task["branch"], task["mode"])
+        bindings = self.bindings.setdefault(scope, {})
+        session = bindings.get(parent)
+        action = task.get("action")
+        if action:
+            if not parent:
+                raise RuntimeError("缺少发起聊天 ID")
+            if action == "link":
+                target = task["target"]
+                session = bindings.get(target) or next(
+                    (s for s in bindings.values() if s.thread_id == target), None)
+                if session is None:
+                    raise RuntimeError("当前目录、分支和权限下未找到目标聊天或 CLI 会话。")
+                bindings[parent] = session
+            elif action == "unlink":
+                bindings.pop(parent, None)
+                session = None
+            peers = [chat for chat, bound in bindings.items() if bound is session]
+            thread = session.thread_id if session else None
+            emit(conn, status=f"聊天 {parent} · CLI {thread or '未创建'} · 关联聊天 {', '.join(peers) or '无'}")
+            return False
+        if session is None:
+            session = Session(self.server)
+            if parent:
+                bindings[parent] = session
+        session.submit(conn, task)
+        return True
+
+
+def handle_client(conn, key, router):
+    # Preserve Listener's mutual authentication without blocking other clients.
+    try:
+        deliver_challenge(conn, key)
+        answer_challenge(conn, key)
+        if conn.poll(START_TIMEOUT):
+            if router.submit(conn, json.loads(conn.recv_bytes())):
+                return  # The session worker now owns the connection.
+            emit(conn, done=True)
+    except (AuthenticationError, EOFError, ConnectionError):
+        pass
+    except Exception as error:
+        try:
+            emit(conn, error=str(error)[:300])
+        except OSError:
+            pass
+    conn.close()
+
+
+def accept_clients(listener, key, router):
+    while not router.server.closed.is_set():
+        try:
+            conn = listener.accept()
+        except OSError:
+            router.server.closed.set()
+            return
+        Thread(target=handle_client, args=(conn, key, router), daemon=True).start()
 
 
 def serve(state, cli, directory=None):
@@ -246,7 +430,7 @@ def serve(state, cli, directory=None):
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     with ExitStack() as stack:
-        lock = stack.enter_context((state / "server-v2.lock").open("a+b"))
+        lock = stack.enter_context((state / "server-v3.lock").open("a+b"))
         try:
             lock_file(lock)
         except OSError:
@@ -256,11 +440,11 @@ def serve(state, cli, directory=None):
         process = subprocess.Popen([cli, "app-server", *CLI_ARGS, "--listen", url, "--ws-auth",
                                     "capability-token", "--ws-token-sha256", digest],
                                    env=cli_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=stack.enter_context((state / "server-v2.log").open("w")))
+                                   stderr=stack.enter_context((state / "server-v3.log").open("w")))
         stack.callback(process.terminate)
         for _ in range(80):
             if process.poll() is not None:
-                sys.exit("启动失败，查看 server.log")
+                sys.exit(f"启动失败，查看 {state / 'server-v3.log'}")
             try:
                 ws = open_socket(url, additional_headers={"Authorization": f"Bearer {token}"},
                                  proxy=None, max_size=None)
@@ -271,20 +455,11 @@ def serve(state, cli, directory=None):
             sys.exit("CLI 启动超时")
         stack.callback(ws.close)
         server = Server(ws, process)
-        listener = stack.enter_context(Listener(address, authkey=ensure_key(state)))
+        listener = stack.enter_context(Listener(address, backlog=32))
         print(f"Codex CLI PID {process.pid} · {MODEL} / {EFFORT} / {TIER} · 等待任务", flush=True)
-        while process.poll() is None:
-            with listener.accept() as conn:
-                server.conn = conn
-                try:
-                    server.run(json.loads(conn.recv_bytes()))
-                    server.emit(done=True)
-                except (EOFError, ConnectionError):
-                    pass
-                except RuntimeError as error:
-                    server.emit(error=str(error)[:300])
-                finally:
-                    server.conn = None
+        router = Router(server)
+        Thread(target=accept_clients, args=(listener, ensure_key(state), router), daemon=True).start()
+        server.closed.wait()
 
 
 if __name__ == "__main__":
