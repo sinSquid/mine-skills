@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在指定项目运行一轮 Codex CLI，向主对话输出简短事件和最终答复。"""
+"""将用户任务交给 Codex CLI，在标准输出返回面向用户的最终答复。"""
 
 import argparse
 import json
@@ -112,10 +112,12 @@ def main():
     if not task:
         sys.exit("请通过标准输入传入任务。")
     instructions = f"""你是本轮 CLI 执行者。项目 {directory}，分支 {project['branch']}，权限 {mode}。
-直接完成下方任务，禁止再次委派、调用 codex 或 codex-cli-runner。遵守全局和项目 AGENTS.md。
+直接完成下方任务，禁止再次委派、调用 codex 或 codex-cli-runner。遵守全局和项目 AGENTS.md 中的执行者约定。
 本轮授权仅以下方任务为准。保留已有改动，禁止提交、推送、部署、对外发送消息和修改设备网络。
 只读时禁止任何写入。写入时仅修改明确授权的范围。遇到权限或范围阻塞，报告事实，不绕过限制。
-简要返回结论、关键路径、实际验证命令和结果、未验证项或阻塞。不要输出凭据或长日志。
+简单问题直接回答，方案讨论只分析。开发任务自行检查项目约定、分支和已有改动，完成实现、差异审查和必要验证。
+直接写给用户，遵循用户要求的语言和格式。交付改动时简述结果、验证及未验证项。需要决定时只问关键问题。
+不要输出凭据、长日志或给转发者的操作建议。
 
 {task}"""
     report(f"[启动] {cli} · {directory} · {project['branch']} · {mode}")
@@ -136,7 +138,8 @@ def main():
     session = None
     for event in task_events():
         if "status" in event:
-            report(event["status"])
+            if not event["status"].startswith(("命令结束 ·", "文件变更 ·")):
+                report(event["status"])
             continue
         kind = event.get("type")
         if kind == "thread.started":
@@ -147,10 +150,6 @@ def main():
             action = item["type"]
             if action == "agent_message":
                 final = item["text"].strip()
-            elif action == "command_execution":
-                report(f"[命令结束] 退出码 {item.get('exit_code')}")
-            elif action == "file_change":
-                report(f"[文件] {len(item['changes'])} 项 · {item.get('status')}")
         elif kind in ("error", "turn.failed"):
             error = event.get("error") or event
             report(f"[CLI] {str(error.get('message', kind))[:300]}")
