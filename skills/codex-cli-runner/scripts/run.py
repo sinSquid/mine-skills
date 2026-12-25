@@ -58,6 +58,7 @@ def main():
     modes.add_argument("--start", action="store_true", help="启动或检查常驻 CLI")
     modes.add_argument("--foreground", action="store_true", help="在当前交互终端运行常驻 CLI")
     modes.add_argument("--once", action="store_true", help="使用 codex exec 运行一轮")
+    modes.add_argument("--reuse", action="store_true", help="仅在当前聊天已有可用的 CLI 会话时执行")
     modes.add_argument("--status", action="store_true", help="查看当前聊天关联的 CLI 会话")
     modes.add_argument("--link", type=UUID, help="关联当前范围内已有的聊天 ID 或 CLI 会话 ID")
     modes.add_argument("--unlink", action="store_true", help="解除当前聊天关联，下次创建独立会话")
@@ -73,8 +74,11 @@ def main():
         sys.exit("PATH 中没有终端 codex。")
     state = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "codex-cli-runner"
     state = state.expanduser().resolve()
-    state.mkdir(mode=0o700, exist_ok=True)
+    if not args.reuse:
+        state.mkdir(mode=0o700, exist_ok=True)
     parent = os.getenv("CODEX_THREAD_ID")
+    if args.reuse and not parent:
+        parser.error("--reuse 需要 CODEX_THREAD_ID")
     if parent and (state / parent).is_file():
         sys.exit("执行会话禁止递归分发。")
     directory = (args.project or Path.cwd()).expanduser().resolve(strict=True)
@@ -121,15 +125,18 @@ def main():
 
 {task}"""
     report(f"[启动] {cli} · {directory} · {project['branch']} · {mode}")
+
     def task_events():
         if not args.once:
+            request = dict(project, mode=mode, parent=parent, instructions=instructions)
+            if args.reuse:
+                request["action"] = "reuse"
             try:
-                yield from dispatch(state, cli, {
-                    "cwd": str(directory), "mode": mode, "instructions": instructions,
-                    "parent": parent, "branch": project["branch"], "root": project["root"],
-                })
+                yield from dispatch(state, cli, request)
                 return
             except Unavailable as error:
+                if args.reuse:
+                    sys.exit(str(error))
                 report(f"[单次执行] {error}，使用 codex exec。")
         yield from execute_once(cli, directory, mode, instructions, project["root"])
 
@@ -138,6 +145,7 @@ def main():
     session = None
     for event in task_events():
         if "status" in event:
+            # Already-running workers may still send these unused progress events.
             if not event["status"].startswith(("命令结束 ·", "文件变更 ·")):
                 report(event["status"])
             continue
@@ -155,6 +163,8 @@ def main():
             report(f"[CLI] {str(error.get('message', kind))[:300]}")
         elif kind == "turn.completed":
             completed = True
+    if args.reuse and session is None:
+        sys.exit("常驻 CLI 未受理 --reuse 任务，请检查是否支持明确复用。")
     if not completed or not session or not final:
         sys.exit("未获得完整结果。请核对现场后再继续。")
     print(final)

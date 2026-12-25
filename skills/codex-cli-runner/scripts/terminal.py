@@ -29,6 +29,10 @@ class Unavailable(Exception):
     """仅在任务发送前报告，调用方可以安全地改用 codex exec。"""
 
 
+class RPCError(RuntimeError):
+    """An explicit error response from the CLI, not a lost response."""
+
+
 def lock_file(handle):
     if os.name == "nt":
         import msvcrt
@@ -136,6 +140,8 @@ def dispatch(state, cli, request):
             raise FileNotFoundError("实例密钥尚未写入")
         conn = Client(address, authkey=key)
     except (FileNotFoundError, ConnectionRefusedError):
+        if request.get("action") == "reuse":
+            raise Unavailable("常驻 CLI 不可用，无法复用当前会话。") from None
         conn = start_locked(state, cli)
     with conn:
         conn.send_bytes(json.dumps(request).encode())
@@ -219,7 +225,7 @@ class Server:
             if message is None:
                 raise RuntimeError("常驻 CLI 连接中断")
             if "error" in message:
-                raise RuntimeError(message["error"]["message"])
+                raise RPCError(message["error"]["message"])
             return message["result"]
         finally:
             with self.lock:
@@ -238,11 +244,25 @@ class Session:
         self.thread_id = None
         self.jobs = deque()
         self.lock = Lock()
-        self.events = Queue()
         self.uncertain = False
 
-    def submit(self, conn, task):
+    def check_ready(self):
+        # The caller holds the session lock.
+        if self.uncertain:
+            raise RuntimeError("上轮执行状态未确认，当前 CLI 会话暂停执行。")
+        if self.server.closed.is_set():
+            raise RuntimeError("常驻 CLI 连接已关闭。")
+        if not self.thread_id:
+            raise RuntimeError("目标 CLI 会话尚未创建。")
+
+    def set_uncertain(self, uncertain):
         with self.lock:
+            self.uncertain = uncertain
+
+    def submit(self, conn, task, *, reuse=False):
+        with self.lock:
+            if reuse:
+                self.check_ready()
             if self.jobs:
                 emit(conn, status="同一 CLI 会话正在执行任务，已排队。")
             self.jobs.append((conn, task))
@@ -270,7 +290,7 @@ class Session:
 
     def run(self, conn, task):
         if self.uncertain:
-            raise RuntimeError("上轮执行状态未知，请核对现场后解除关联。")
+            raise RuntimeError("上轮执行状态未确认，当前 CLI 会话暂停执行。")
         parent = task.get("parent")
         session = self.thread_id
         if not session:
@@ -285,58 +305,71 @@ class Session:
                     or Path(info["cwd"]) != Path(task["cwd"])):
                 raise RuntimeError("CLI 未确认临时模式、目录或权限，已停止。")
             session = thread["id"]
-            self.thread_id = session
+            with self.lock:
+                self.thread_id = session
         label = parent[-8:] if parent else "standalone"
         print(f"[{label}] {task['cwd']} · {task['branch']} · {task['mode']}", flush=True)
         emit(conn, type="thread.started", thread_id=session)
+        events = Queue()
         with self.server.lock:
-            self.server.channels[session] = self.events
+            self.server.channels[session] = events
         try:
-            self.turn(conn, task, session)
-        except TimeoutError:
-            # A late turn/start or interrupt response cannot safely be replayed.
-            self.uncertain = True
-            raise
+            self.turn(conn, task, session, events)
         finally:
             with self.server.lock:
                 self.server.channels.pop(session, None)
 
-    def turn(self, conn, task, session):
-        turn = self.server.call("turn/start", {
-            "threadId": session, "model": MODEL, "effort": EFFORT, "serviceTier": TIER,
-            "input": [{"type": "text", "text": task["instructions"]}],
-        })["turn"]["id"]
+    def turn(self, conn, task, session, events):
         try:
-            while True:
-                if conn.poll():
-                    raise ConnectionAbortedError("任务调用方已断开")
-                try:
-                    message = self.events.get(timeout=0.25)
-                except Empty:
-                    continue
-                if message is None:
-                    raise RuntimeError("常驻 CLI 连接中断")
-                data = message.get("params", {})
-                if data.get("threadId") != session:
-                    continue
-                method = message.get("method")
-                if method == "turn/completed" and data["turn"]["id"] == turn:
-                    result = data["turn"]
-                    if result["status"] != "completed":
-                        raise RuntimeError((result.get("error") or {}).get("message", result["status"]))
-                    emit(conn, type="turn.completed")
-                    return
-                if method == "item/completed" and data.get("turnId") == turn:
-                    item = data["item"]
-                    if item["type"] == "agentMessage" and item.get("phase") != "commentary":
-                        emit(conn, type="item.completed", item={"type": "agent_message", "text": item["text"]})
-                    elif item["type"] == "commandExecution":
-                        emit(conn, status=f"命令结束 · 退出码 {item.get('exitCode')}")
-                    elif item["type"] == "fileChange":
-                        emit(conn, status=f"文件变更 · {len(item['changes'])} 项")
-        except (ConnectionError, EOFError):
-            self.server.call("turn/interrupt", {"threadId": session, "turnId": turn})
+            turn = self.server.call("turn/start", {
+                "threadId": session, "model": MODEL, "effort": EFFORT, "serviceTier": TIER,
+                "input": [{"type": "text", "text": task["instructions"]}],
+            })["turn"]["id"]
+            if not turn:
+                raise RuntimeError("CLI 未返回本轮执行 ID。")
+        except RPCError:
             raise
+        except Exception:
+            self.set_uncertain(True)
+            raise
+        try:
+            result = self.wait_turn(events, turn, conn)
+        except (OSError, EOFError):
+            self.set_uncertain(True)
+            try:
+                self.server.call("turn/interrupt", {"threadId": session, "turnId": turn})
+            except Exception:
+                # A failed interrupt still allows the turn to finish on its own.
+                pass
+            self.wait_turn(events, turn)
+            self.set_uncertain(False)
+            raise
+        except Exception:
+            self.set_uncertain(True)
+            raise
+        # Losing the caller after this point cannot leave a running turn behind.
+        if result["status"] != "completed":
+            raise RuntimeError((result.get("error") or {}).get("message", result["status"]))
+        emit(conn, type="turn.completed")
+
+    def wait_turn(self, events, turn, conn=None):
+        while True:
+            if conn is not None and conn.poll():
+                raise ConnectionAbortedError("任务调用方已断开")
+            try:
+                message = events.get(timeout=0.25 if conn is not None else None)
+            except Empty:
+                continue
+            if message is None:
+                raise RuntimeError("常驻 CLI 连接中断")
+            data = message["params"]
+            method = message["method"]
+            if method == "turn/completed" and data["turn"]["id"] == turn:
+                return data["turn"]
+            if conn is not None and method == "item/completed" and data.get("turnId") == turn:
+                item = data["item"]
+                if item["type"] == "agentMessage" and item.get("phase") != "commentary":
+                    emit(conn, type="item.completed", item={"type": "agent_message", "text": item["text"]})
 
 
 class Router:
@@ -366,13 +399,20 @@ class Router:
         if action:
             if not parent:
                 raise RuntimeError("缺少发起聊天 ID")
+            if action == "reuse":
+                if session is None:
+                    raise RuntimeError("当前目录、分支和权限下没有已关联的 CLI 会话。")
+                session.submit(conn, task, reuse=True)
+                return True
             if action == "link":
                 target = task["target"]
                 session = bindings.get(target) or next(
                     (s for s in bindings.values() if s.thread_id == target), None)
                 if session is None:
                     raise RuntimeError("当前目录、分支和权限下未找到目标聊天或 CLI 会话。")
-                bindings[parent] = session
+                with session.lock:
+                    session.check_ready()
+                    bindings[parent] = session
             elif action == "unlink":
                 bindings.pop(parent, None)
                 session = None
